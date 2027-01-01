@@ -74,7 +74,9 @@ class DistributedCoordinator(
         scope: CoroutineScope,
         videoInfo: VideoInfo,
         targetFps: TargetFps,
-        engineType: InterpolatorEngineType
+        engineType: InterpolatorEngineType,
+        outputResolution: OutputResolution = OutputResolution.ORIGINAL,
+        enableUltraHdr: Boolean = false
     ) {
         cancelJob()
         currentJob = scope.launch(Dispatchers.Default) {
@@ -351,14 +353,19 @@ class DistributedCoordinator(
                     }
                 }
 
-                // 5. Encode H.264 MP4 + Lossless Audio Muxing
+                // 5. Encode via GPU EGL Surface (BT.709 SDR or 10-bit HEVC BT.2020 HLG Ultra HDR) + Lossless Audio Muxing
+                val (targetW, targetH) = outputResolution.computeDimensions(videoInfo.width, videoInfo.height)
                 val totalOut = orderedEncodable.size
+                val encodeModeLabel = buildString {
+                    append("${targetW}×${targetH}")
+                    if (enableUltraHdr) append(" Ultra HDR (10-bit HLG)") else append(" BT.709")
+                }
                 _progress.value = _progress.value.copy(
                     phase = JobPhase.ENCODING,
                     encodedFrames = 0,
                     totalOutputFrames = totalOut,
                     elapsedMs = System.currentTimeMillis() - startTime,
-                    statusDetail = "H.264 エンコード & 無劣化音声マルチプレクス中..."
+                    statusDetail = "GPU エンコード ($encodeModeLabel) & 無劣化音声結合中..."
                 )
                 if (nearby.isConnected) {
                     nearby.sendMessage(
@@ -375,29 +382,33 @@ class DistributedCoordinator(
 
                 val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                 val outDir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
-                val outFile = File(outDir, "FrameLink_${targetFps.fps}fps_$timestamp.mp4")
+                val hdrTag = if (enableUltraHdr) "_UltraHDR" else ""
+                val outFile = File(outDir, "FrameLink_${outputResolution.fileTag}${hdrTag}_${targetFps.fps}fps_$timestamp.mp4")
 
                 val encoder = VideoMuxerEncoder(context)
-                encoder.encodeAndMux(
+                val encodeResult = encoder.encodeAndMux(
                     frames = orderedEncodable,
                     sourceVideoUri = videoInfo.uri,
                     outputFile = outFile,
-                    width = videoInfo.width,
-                    height = videoInfo.height,
+                    sourceWidth = videoInfo.width,
+                    sourceHeight = videoInfo.height,
+                    targetWidth = targetW,
+                    targetHeight = targetH,
                     targetFps = targetFps.fps,
-                    rotationDegrees = videoInfo.rotationDegrees
+                    rotationDegrees = videoInfo.rotationDegrees,
+                    enableUltraHdr = enableUltraHdr
                 ) { encoded, total ->
                     if (encoded % 5 == 0 || encoded == total) {
                         _progress.value = _progress.value.copy(
                             encodedFrames = encoded,
                             totalOutputFrames = total,
                             elapsedMs = System.currentTimeMillis() - startTime,
-                            statusDetail = "エンコード中: $encoded / $total フレーム"
+                            statusDetail = "GPU エンコード ($encodeModeLabel): $encoded / $total"
                         )
                         val pct = 80 + (encoded * 20 / total.coerceAtLeast(1))
                         InterpolationForegroundService.updateNotification(
                             context,
-                            "動画書き出し中 (${targetFps.label})",
+                            "動画書き出し中 (${targetFps.label} / ${outputResolution.fileTag})",
                             "エンコード $encoded / $total",
                             pct.coerceIn(80, 100),
                             100,
@@ -410,12 +421,13 @@ class DistributedCoordinator(
                 val galleryUri = exportToMediaStore(outFile)?.toString()
 
                 val finalElapsed = System.currentTimeMillis() - startTime
+                val hdrSummary = if (encodeResult.usedUltraHdrHlg) "Ultra HDR 10-bit HLG" else "SDR BT.709"
                 _progress.value = _progress.value.copy(
                     phase = JobPhase.COMPLETED,
                     outputVideoPath = outFile.absolutePath,
                     savedGalleryUri = galleryUri,
                     elapsedMs = finalElapsed,
-                    statusDetail = "完了！${targetFps.label} 動画を保存しました (${String.format(Locale.US, "%.1f", finalElapsed / 1000.0)}秒)"
+                    statusDetail = "完了！${encodeResult.actualWidth}×${encodeResult.actualHeight} / ${targetFps.label} / $hdrSummary (${String.format(Locale.US, "%.1f", finalElapsed / 1000.0)}秒)"
                 )
                 if (nearby.isConnected) {
                     nearby.sendMessage(NearbyMessage.JobControl(NearbyMessage.ACTION_COMPLETE, outFile.name))

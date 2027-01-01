@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.graphics.Rect
-import android.graphics.YuvImage
 import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaExtractor
@@ -28,16 +27,16 @@ data class ExtractedFrame(
  * Streams video frames directly from an MP4 [Uri] to disk-backed JPEG files in cache
  * without holding decoded Bitmaps in RAM.
  *
- * Uses MediaCodec (YUV_420_888) as the fast path, and automatically falls back to
- * MediaMetadataRetriever for formats like 10-bit HDR (P010) or codecs whose output
- * Image buffers cannot be converted directly.
+ * Uses MediaCodec (YUV_420_888) with exact BT.709 / BT.601 limited/full-range color
+ * conversion (avoiding YuvImage's BT.601 full-range color shift), and falls back to
+ * MediaMetadataRetriever for 10-bit HDR (P010) or unsupported codec outputs.
  */
 class VideoFrameExtractor(private val context: Context) {
 
     suspend fun extractFrames(
         uri: Uri,
         outputDir: File,
-        jpegQuality: Int = 92,
+        jpegQuality: Int = 94,
         targetWidth: Int = 0,
         targetHeight: Int = 0,
         durationMs: Long = 0L,
@@ -49,14 +48,13 @@ class VideoFrameExtractor(private val context: Context) {
         val codecFrames = runCatching {
             extractWithMediaCodec(uri, outputDir, jpegQuality, onFrameExtracted)
         }.onFailure { t ->
-            Log.w(TAG, "MediaCodec extraction failed, will fall back to MediaMetadataRetriever: ${t.javaClass.simpleName}: ${t.message}")
+            Log.w(TAG, "MediaCodec extraction failed, falling back to MediaMetadataRetriever: ${t.javaClass.simpleName}: ${t.message}")
         }.getOrElse { emptyList() }
 
         if (codecFrames.size >= 2) {
             return@withContext codecFrames
         }
 
-        // Clean any partial frames before fallback extraction
         outputDir.listFiles()?.forEach { runCatching { it.delete() } }
         return@withContext extractWithRetrieverFallback(
             uri = uri,
@@ -98,8 +96,9 @@ class VideoFrameExtractor(private val context: Context) {
             extractor.selectTrack(videoTrackIndex)
             val mime = videoFormat.getString(MediaFormat.KEY_MIME)!!
 
-            // Do not force KEY_COLOR_FORMAT on decoder format; Tensor/Exynos hardware decoders
-            // select their native YUV format and may reject forced values.
+            var colorStandard = readIntOrDefault(videoFormat, MediaFormat.KEY_COLOR_STANDARD, -1)
+            var colorRange = readIntOrDefault(videoFormat, MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+
             decoder = MediaCodec.createDecoderByType(mime)
             decoder.configure(videoFormat, null, null, 0)
             decoder.start()
@@ -110,81 +109,119 @@ class VideoFrameExtractor(private val context: Context) {
             var frameIndex = 0
             var consecutiveNoOutput = 0
             var lastPtsUs = -1L
+            var reusableRowPixels: IntArray? = null
+            var reusableBitmap: Bitmap? = null
 
-            while (!sawOutputEos && isActive) {
-                if (!sawInputEos) {
-                    val inIdx = decoder.dequeueInputBuffer(TIMEOUT_US)
-                    if (inIdx >= 0) {
-                        val inBuf = decoder.getInputBuffer(inIdx)
-                        if (inBuf != null) {
-                            inBuf.clear()
-                            val sampleSize = extractor.readSampleData(inBuf, 0)
-                            if (sampleSize < 0) {
-                                decoder.queueInputBuffer(
-                                    inIdx,
-                                    0,
-                                    0,
-                                    0L,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                                )
-                                sawInputEos = true
-                            } else {
-                                val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
-                                decoder.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
-                                extractor.advance()
-                            }
-                        }
-                    }
-                }
-
-                val outIdx = decoder.dequeueOutputBuffer(bufferInfo, TIMEOUT_US)
-                when {
-                    outIdx >= 0 -> {
-                        consecutiveNoOutput = 0
-                        val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                        if (bufferInfo.size > 0) {
-                            val image = runCatching { decoder.getOutputImage(outIdx) }.getOrNull()
-                            if (image != null) {
-                                try {
-                                    if (image.format != ImageFormat.YUV_420_888 || image.planes.size < 3) {
-                                        throw UnsupportedOperationException("Unsupported image format: ${image.format}")
-                                    }
-                                    val outFile = File(outputDir, "src_%06d.jpg".format(frameIndex))
-                                    saveYuvImageAsJpeg(image, outFile, jpegQuality)
-                                    val safePts = if (bufferInfo.presentationTimeUs <= lastPtsUs) {
-                                        lastPtsUs + 33_333L
-                                    } else {
-                                        bufferInfo.presentationTimeUs.coerceAtLeast(0L)
-                                    }
-                                    lastPtsUs = safePts
-                                    val item = ExtractedFrame(
-                                        index = frameIndex,
-                                        file = outFile,
-                                        ptsUs = safePts
+            try {
+                while (!sawOutputEos && isActive) {
+                    if (!sawInputEos) {
+                        val inIdx = decoder.dequeueInputBuffer(TIMEOUT_US)
+                        if (inIdx >= 0) {
+                            val inBuf = decoder.getInputBuffer(inIdx)
+                            if (inBuf != null) {
+                                inBuf.clear()
+                                val sampleSize = extractor.readSampleData(inBuf, 0)
+                                if (sampleSize < 0) {
+                                    decoder.queueInputBuffer(
+                                        inIdx,
+                                        0,
+                                        0,
+                                        0L,
+                                        MediaCodec.BUFFER_FLAG_END_OF_STREAM
                                     )
-                                    extracted += item
-                                    onFrameExtracted(item)
-                                    frameIndex++
-                                } finally {
-                                    runCatching { image.close() }
+                                    sawInputEos = true
+                                } else {
+                                    val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
+                                    decoder.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
+                                    extractor.advance()
                                 }
                             }
                         }
-                        decoder.releaseOutputBuffer(outIdx, false)
-                        if (isEos) {
-                            sawOutputEos = true
+                    }
+
+                    val outIdx = decoder.dequeueOutputBuffer(bufferInfo, TIMEOUT_US)
+                    when {
+                        outIdx >= 0 -> {
+                            consecutiveNoOutput = 0
+                            val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                            if (bufferInfo.size > 0) {
+                                val image = runCatching { decoder.getOutputImage(outIdx) }.getOrNull()
+                                if (image != null) {
+                                    try {
+                                        if (image.format != ImageFormat.YUV_420_888 || image.planes.size < 3) {
+                                            throw UnsupportedOperationException("Unsupported image format: ${image.format}")
+                                        }
+                                        val crop = evenCropRect(image)
+                                        val w = crop.width()
+                                        val h = crop.height()
+                                        if (reusableBitmap == null || reusableBitmap!!.width != w || reusableBitmap!!.height != h) {
+                                            reusableBitmap?.recycle()
+                                            reusableBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                            reusableRowPixels = IntArray(w)
+                                        }
+                                        val useBt709 = when (colorStandard) {
+                                            MediaFormat.COLOR_STANDARD_BT709,
+                                            MediaFormat.COLOR_STANDARD_BT2020 -> true
+                                            MediaFormat.COLOR_STANDARD_BT601_NTSC,
+                                            MediaFormat.COLOR_STANDARD_BT601_PAL -> false
+                                            else -> minOf(w, h) >= 720
+                                        }
+                                        val isFullRange = colorRange == MediaFormat.COLOR_RANGE_FULL
+
+                                        yuv420888ToBitmap(
+                                            image = image,
+                                            crop = crop,
+                                            dest = reusableBitmap!!,
+                                            rowBuf = reusableRowPixels!!,
+                                            useBt709 = useBt709,
+                                            isFullRange = isFullRange
+                                        )
+
+                                        val outFile = File(outputDir, "src_%06d.jpg".format(frameIndex))
+                                        FileOutputStream(outFile).use { fos ->
+                                            reusableBitmap!!.compress(Bitmap.CompressFormat.JPEG, jpegQuality, fos)
+                                        }
+
+                                        val safePts = if (bufferInfo.presentationTimeUs <= lastPtsUs) {
+                                            lastPtsUs + 33_333L
+                                        } else {
+                                            bufferInfo.presentationTimeUs.coerceAtLeast(0L)
+                                        }
+                                        lastPtsUs = safePts
+                                        val item = ExtractedFrame(
+                                            index = frameIndex,
+                                            file = outFile,
+                                            ptsUs = safePts
+                                        )
+                                        extracted += item
+                                        onFrameExtracted(item)
+                                        frameIndex++
+                                    } finally {
+                                        runCatching { image.close() }
+                                    }
+                                }
+                            }
+                            decoder.releaseOutputBuffer(outIdx, false)
+                            if (isEos) {
+                                sawOutputEos = true
+                            }
                         }
-                    }
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        Log.d(TAG, "Decoder output format changed: ${decoder.outputFormat}")
-                    }
-                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        consecutiveNoOutput++
-                        if (sawInputEos && consecutiveNoOutput > MAX_EOS_RETRIES) {
-                            break
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val outFmt = decoder.outputFormat
+                            colorStandard = readIntOrDefault(outFmt, MediaFormat.KEY_COLOR_STANDARD, colorStandard)
+                            colorRange = readIntOrDefault(outFmt, MediaFormat.KEY_COLOR_RANGE, colorRange)
+                            Log.d(TAG, "Decoder output format: std=$colorStandard range=$colorRange")
+                        }
+                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                            consecutiveNoOutput++
+                            if (sawInputEos && consecutiveNoOutput > MAX_EOS_RETRIES) {
+                                break
+                            }
                         }
                     }
                 }
+            } finally {
+                reusableBitmap?.recycle()
             }
         } finally {
             runCatching { decoder?.stop() }
@@ -251,30 +288,29 @@ class VideoFrameExtractor(private val context: Context) {
         extracted
     }
 
-    private fun saveYuvImageAsJpeg(image: Image, outputFile: File, quality: Int) {
+    private fun evenCropRect(image: Image): Rect {
         val rawCrop = image.cropRect
         val left = rawCrop.left.coerceIn(0, (image.width - 2).coerceAtLeast(0)) and 1.inv()
         val top = rawCrop.top.coerceIn(0, (image.height - 2).coerceAtLeast(0)) and 1.inv()
         val right = rawCrop.right.coerceIn(left + 2, image.width) and 1.inv()
         val bottom = rawCrop.bottom.coerceIn(top + 2, image.height) and 1.inv()
-        val crop = Rect(left, top, right, bottom)
-        val width = crop.width()
-        val height = crop.height()
-        require(width >= 2 && height >= 2) { "Invalid video frame dimensions: ${width}x$height" }
-
-        val nv21 = yuv420888ToNv21(image, crop)
-        FileOutputStream(outputFile).use { fos ->
-            val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
-            yuvImage.compressToJpeg(Rect(0, 0, width, height), quality, fos)
-        }
+        return Rect(left, top, right, bottom)
     }
 
-    private fun yuv420888ToNv21(image: Image, crop: Rect): ByteArray {
+    /**
+     * Exact fixed-point YUV_420_888 -> ARGB_8888 conversion supporting both BT.709 (HD)
+     * and BT.601 (SD), limited and full range, with strict buffer bounds checks.
+     */
+    private fun yuv420888ToBitmap(
+        image: Image,
+        crop: Rect,
+        dest: Bitmap,
+        rowBuf: IntArray,
+        useBt709: Boolean,
+        isFullRange: Boolean
+    ) {
         val width = crop.width()
         val height = crop.height()
-        val ySize = width * height
-        val uvSize = (width / 2) * (height / 2) * 2
-        val out = ByteArray(ySize + uvSize)
 
         val yPlane = image.planes[0]
         val uPlane = image.planes[1]
@@ -290,23 +326,6 @@ class VideoFrameExtractor(private val context: Context) {
 
         val yRowStride = yPlane.rowStride
         val yPixelStride = yPlane.pixelStride
-        var dstPos = 0
-        for (row in 0 until height) {
-            val srcRowOffset = (row + crop.top) * yRowStride + crop.left * yPixelStride
-            if (yPixelStride == 1 && srcRowOffset >= 0 && srcRowOffset + width <= yLimit) {
-                yBuf.position(srcRowOffset)
-                yBuf.get(out, dstPos, width)
-                dstPos += width
-            } else {
-                for (col in 0 until width) {
-                    val idx = srcRowOffset + col * yPixelStride
-                    out[dstPos++] = if (idx in 0 until yLimit) yBuf.get(idx) else 0
-                }
-            }
-        }
-
-        val chromaHeight = height / 2
-        val chromaWidth = width / 2
         val uRowStride = uPlane.rowStride
         val uPixelStride = uPlane.pixelStride
         val vRowStride = vPlane.rowStride
@@ -315,19 +334,69 @@ class VideoFrameExtractor(private val context: Context) {
         val cropTopHalf = crop.top / 2
         val cropLeftHalf = crop.left / 2
 
-        for (row in 0 until chromaHeight) {
-            val uRowOff = (row + cropTopHalf) * uRowStride + cropLeftHalf * uPixelStride
-            val vRowOff = (row + cropTopHalf) * vRowStride + cropLeftHalf * vPixelStride
-            for (col in 0 until chromaWidth) {
-                val vIdx = vRowOff + col * vPixelStride
-                val uIdx = uRowOff + col * uPixelStride
-                // NV21 expects V then U interleaved
-                out[dstPos++] = if (vIdx in 0 until vLimit) vBuf.get(vIdx) else 128.toByte()
-                out[dstPos++] = if (uIdx in 0 until uLimit) uBuf.get(uIdx) else 128.toByte()
+        // 10-bit fixed-point coefficients (scaled by 1024)
+        val yScale: Int
+        val yOffset: Int
+        val rv: Int
+        val gu: Int
+        val gv: Int
+        val bu: Int
+
+        if (isFullRange) {
+            yScale = 1024
+            yOffset = 0
+            if (useBt709) {
+                rv = 1612; gu = 192; gv = 479; bu = 1900
+            } else {
+                rv = 1436; gu = 352; gv = 731; bu = 1815
+            }
+        } else {
+            // Standard video limited range (Y: 16..235, UV: 16..240)
+            yScale = 1192
+            yOffset = 16
+            if (useBt709) {
+                rv = 1836; gu = 218; gv = 546; bu = 2163
+            } else {
+                rv = 1634; gu = 401; gv = 833; bu = 2066
             }
         }
 
-        return out
+        for (row in 0 until height) {
+            val yRowOff = (row + crop.top) * yRowStride + crop.left * yPixelStride
+            val uvRow = (row ushr 1) + cropTopHalf
+            val uRowOff = uvRow * uRowStride + cropLeftHalf * uPixelStride
+            val vRowOff = uvRow * vRowStride + cropLeftHalf * vPixelStride
+
+            for (col in 0 until width) {
+                val yIdx = yRowOff + col * yPixelStride
+                val uvCol = col ushr 1
+                val uIdx = uRowOff + uvCol * uPixelStride
+                val vIdx = vRowOff + uvCol * vPixelStride
+
+                val yRaw = if (yIdx in 0 until yLimit) (yBuf.get(yIdx).toInt() and 0xFF) else 16
+                val uRaw = if (uIdx in 0 until uLimit) (uBuf.get(uIdx).toInt() and 0xFF) else 128
+                val vRaw = if (vIdx in 0 until vLimit) (vBuf.get(vIdx).toInt() and 0xFF) else 128
+
+                val yVal = (yRaw - yOffset).coerceAtLeast(0) * yScale
+                val uVal = uRaw - 128
+                val vVal = vRaw - 128
+
+                val r = ((yVal + rv * vVal + 512) shr 10).coerceIn(0, 255)
+                val g = ((yVal - gu * uVal - gv * vVal + 512) shr 10).coerceIn(0, 255)
+                val b = ((yVal + bu * uVal + 512) shr 10).coerceIn(0, 255)
+
+                rowBuf[col] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+            dest.setPixels(rowBuf, 0, width, 0, row, width, 1)
+        }
+    }
+
+    private fun readIntOrDefault(format: MediaFormat, key: String, defaultValue: Int): Int {
+        return if (format.containsKey(key)) {
+            runCatching { format.getInteger(key) }.getOrDefault(defaultValue)
+        } else {
+            defaultValue
+        }
     }
 
     companion object {

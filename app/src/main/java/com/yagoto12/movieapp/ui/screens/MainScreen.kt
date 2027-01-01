@@ -98,7 +98,7 @@ fun MainScreen(viewModel: MainViewModel) {
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
-                text = "端末: ${state.localDeviceName} • オフラインP2P分散フレーム補間 (v1.0.1)",
+                text = "端末: ${state.localDeviceName} • オフラインP2P分散フレーム補間 (v1.1.0)",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -232,6 +232,8 @@ fun MainScreen(viewModel: MainViewModel) {
                     state = state,
                     onPickVideo = { videoPickerLauncher.launch(arrayOf("video/mp4", "video/*")) },
                     onSelectFps = viewModel::selectTargetFps,
+                    onSelectResolution = viewModel::selectOutputResolution,
+                    onToggleUltraHdr = viewModel::setUltraHdrEnabled,
                     onSelectEngine = viewModel::selectEngine,
                     onStartNearby = viewModel::startNearbyConnection,
                     onStopNearby = viewModel::stopNearbyConnection,

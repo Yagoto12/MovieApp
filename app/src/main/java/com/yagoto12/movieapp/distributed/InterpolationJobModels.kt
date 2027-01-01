@@ -8,6 +8,26 @@ enum class TargetFps(val fps: Int, val multiplier: Int, val label: String, val b
     FPS_90(90, 3, "90 FPS", "実験 3x")
 }
 
+enum class OutputResolution(
+    val shortSideTarget: Int,
+    val label: String,
+    val fileTag: String
+) {
+    ORIGINAL(0, "元の解像度", "Orig"),
+    WQHD_1440P(1440, "WQHD (1440p)", "WQHD"),
+    UHD_4K(2160, "4K UHD (2160p)", "4K");
+
+    fun computeDimensions(srcWidth: Int, srcHeight: Int): Pair<Int, Int> {
+        if (shortSideTarget <= 0) return srcWidth to srcHeight
+        val shortSide = minOf(srcWidth, srcHeight).coerceAtLeast(16)
+        if (shortSide >= shortSideTarget) return srcWidth to srcHeight
+        val scale = shortSideTarget.toDouble() / shortSide.toDouble()
+        val w = (((srcWidth * scale).toInt() + 8) / 16) * 16
+        val h = (((srcHeight * scale).toInt() + 8) / 16) * 16
+        return w.coerceAtLeast(16) to h.coerceAtLeast(16)
+    }
+}
+
 enum class JobPhase(val label: String) {
     IDLE("待機中"),
     EXTRACTING("フレーム抽出中"),

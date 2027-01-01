@@ -29,6 +29,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Hd
+import androidx.compose.material.icons.rounded.HdrStrong
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radar
@@ -47,6 +49,7 @@ import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -59,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.yagoto12.movieapp.distributed.JobPhase
+import com.yagoto12.movieapp.distributed.OutputResolution
 import com.yagoto12.movieapp.distributed.TargetFps
 import com.yagoto12.movieapp.interpolation.InterpolatorEngineType
 import com.yagoto12.movieapp.nearby.NearbyConnectionStatus
@@ -72,6 +76,8 @@ fun HostPanel(
     state: MainUiState,
     onPickVideo: () -> Unit,
     onSelectFps: (TargetFps) -> Unit,
+    onSelectResolution: (OutputResolution) -> Unit,
+    onToggleUltraHdr: (Boolean) -> Unit,
     onSelectEngine: (InterpolatorEngineType) -> Unit,
     onStartNearby: () -> Unit,
     onStopNearby: () -> Unit,
@@ -289,6 +295,93 @@ fun HostPanel(
                                 label = { Text("${fps.label} (${fps.badge})") }
                             )
                         }
+                    }
+                }
+
+                // Output Resolution Upscaling (1080p -> WQHD / 4K via GPU CAS shader)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "出力解像度アップスケール (GPU CAS)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutputResolution.entries.forEach { res ->
+                            FilterChip(
+                                selected = state.outputResolution == res,
+                                onClick = { onSelectResolution(res) },
+                                enabled = !job.isRunning,
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Hd, contentDescription = null, modifier = Modifier.size(16.dp))
+                                },
+                                label = { Text(res.label) }
+                            )
+                        }
+                    }
+                    state.selectedVideo?.let { v ->
+                        val (tw, th) = state.outputResolution.computeDimensions(v.width, v.height)
+                        if (tw != v.width || th != v.height) {
+                            Text(
+                                text = "出力サイズ: ${v.width}×${v.height} → ${tw}×${th} (GPU シャープニング補間)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+
+                // Ultra HDR (10-bit HEVC / BT.2020 HLG) Toggle
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = if (state.enableUltraHdr) {
+                        MaterialTheme.colorScheme.tertiaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.HdrStrong,
+                                contentDescription = null,
+                                tint = if (state.enableUltraHdr) {
+                                    MaterialTheme.colorScheme.onTertiaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = "Ultra HDR 出力 (10-bit HLG / BT.2020)",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                                Text(
+                                    text = "HEVC Main10 でハイライト輝度を拡張（Pixel Actua HDR対応）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = state.enableUltraHdr,
+                            onCheckedChange = onToggleUltraHdr,
+                            enabled = !job.isRunning
+                        )
                     }
                 }
 

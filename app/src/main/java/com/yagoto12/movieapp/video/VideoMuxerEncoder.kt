@@ -1,15 +1,14 @@
 package com.yagoto12.movieapp.video
 
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
+import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
@@ -23,10 +22,19 @@ data class EncodableFrame(
     val deleteAfterEncode: Boolean = true
 )
 
+data class EncodeResult(
+    val outputFile: File,
+    val actualWidth: Int,
+    val actualHeight: Int,
+    val usedUltraHdrHlg: Boolean,
+    val codecMime: String
+)
+
 /**
- * Encodes an ordered sequence of disk-backed frames into H.264 MP4 with exact
- * presentation timestamps (60FPS or 90FPS) and losslessly muxes the original
- * audio track from [sourceVideoUri] without re-encoding or A/V desync.
+ * Encodes an ordered sequence of disk-backed frames via GPU EGL Surface (`COLOR_FormatSurface`)
+ * with exact nanosecond presentation timestamps (60FPS / 90FPS), optional GPU upscaling
+ * (WQHD 1440p / 4K 2160p with CAS sharpening), optional 10-bit HEVC Ultra HDR (BT.2020 HLG),
+ * and lossless original audio track passthrough muxing.
  */
 class VideoMuxerEncoder(private val context: Context) {
 
@@ -34,26 +42,125 @@ class VideoMuxerEncoder(private val context: Context) {
         frames: List<EncodableFrame>,
         sourceVideoUri: Uri,
         outputFile: File,
-        width: Int,
-        height: Int,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        targetWidth: Int,
+        targetHeight: Int,
         targetFps: Int,
         rotationDegrees: Int,
+        enableUltraHdr: Boolean,
         onProgress: suspend (encodedCount: Int, totalCount: Int) -> Unit
-    ): File = withContext(Dispatchers.IO) {
+    ): EncodeResult = withContext(Dispatchers.IO) {
         require(frames.isNotEmpty()) { "エンコード対象のフレームがありません" }
         outputFile.parentFile?.mkdirs()
         if (outputFile.exists()) outputFile.delete()
 
-        // AVC encoders require even dimensions
-        val encWidth = (width and 1.inv()).coerceAtLeast(16)
-        val encHeight = (height and 1.inv()).coerceAtLeast(16)
+        // Align output dimensions to multiples of 16 for universal hardware encoder compatibility
+        val encWidth = align16(targetWidth).coerceAtLeast(16)
+        val encHeight = align16(targetHeight).coerceAtLeast(16)
+        val isUpscaling = encWidth > sourceWidth || encHeight > sourceHeight
 
-        val bitrate = estimateBitrate(encWidth, encHeight, targetFps)
-        val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encWidth, encHeight).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+        // Try 10-bit HEVC Ultra HDR (BT.2020 HLG) if requested; gracefully fall back to 8-bit SDR BT.709 if unsupported
+        val useHevc = enableUltraHdr || maxOf(encWidth, encHeight) >= 2560
+        if (enableUltraHdr) {
+            val hdrAttempt = runCatching {
+                encodeInternal(
+                    frames = frames,
+                    sourceVideoUri = sourceVideoUri,
+                    outputFile = outputFile,
+                    encWidth = encWidth,
+                    encHeight = encHeight,
+                    targetFps = targetFps,
+                    rotationDegrees = rotationDegrees,
+                    mimeType = MediaFormat.MIMETYPE_VIDEO_HEVC,
+                    ultraHdrHlg = true,
+                    enableSharpening = isUpscaling,
+                    deleteAfterEncode = false,
+                    onProgress = onProgress
+                )
+            }
+            if (hdrAttempt.isSuccess) {
+                return@withContext hdrAttempt.getOrThrow()
+            }
+            Log.w(TAG, "10-bit HEVC Ultra HDR unavailable on this device, falling back to SDR BT.709", hdrAttempt.exceptionOrNull())
+            if (outputFile.exists()) outputFile.delete()
+        }
+
+        val primaryMime = if (useHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        val sdrAttempt = runCatching {
+            encodeInternal(
+                frames = frames,
+                sourceVideoUri = sourceVideoUri,
+                outputFile = outputFile,
+                encWidth = encWidth,
+                encHeight = encHeight,
+                targetFps = targetFps,
+                rotationDegrees = rotationDegrees,
+                mimeType = primaryMime,
+                ultraHdrHlg = false,
+                enableSharpening = isUpscaling,
+                deleteAfterEncode = primaryMime == MediaFormat.MIMETYPE_VIDEO_AVC,
+                onProgress = onProgress
+            )
+        }
+        if (sdrAttempt.isSuccess) {
+            return@withContext sdrAttempt.getOrThrow()
+        }
+
+        // Last-resort fallback to AVC if HEVC failed
+        if (primaryMime != MediaFormat.MIMETYPE_VIDEO_AVC) {
+            Log.w(TAG, "HEVC SDR failed, falling back to AVC", sdrAttempt.exceptionOrNull())
+            if (outputFile.exists()) outputFile.delete()
+            return@withContext encodeInternal(
+                frames = frames,
+                sourceVideoUri = sourceVideoUri,
+                outputFile = outputFile,
+                encWidth = encWidth,
+                encHeight = encHeight,
+                targetFps = targetFps,
+                rotationDegrees = rotationDegrees,
+                mimeType = MediaFormat.MIMETYPE_VIDEO_AVC,
+                ultraHdrHlg = false,
+                enableSharpening = isUpscaling,
+                deleteAfterEncode = true,
+                onProgress = onProgress
+            )
+        }
+
+        throw sdrAttempt.exceptionOrNull() ?: IllegalStateException("エンコードに失敗しました")
+    }
+
+    private suspend fun encodeInternal(
+        frames: List<EncodableFrame>,
+        sourceVideoUri: Uri,
+        outputFile: File,
+        encWidth: Int,
+        encHeight: Int,
+        targetFps: Int,
+        rotationDegrees: Int,
+        mimeType: String,
+        ultraHdrHlg: Boolean,
+        enableSharpening: Boolean,
+        deleteAfterEncode: Boolean,
+        onProgress: suspend (encodedCount: Int, totalCount: Int) -> Unit
+    ): EncodeResult = withContext(Dispatchers.IO) {
+        val bitrate = estimateBitrate(encWidth, encHeight, targetFps, mimeType == MediaFormat.MIMETYPE_VIDEO_HEVC, ultraHdrHlg)
+        val videoFormat = MediaFormat.createVideoFormat(mimeType, encWidth, encHeight).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+
+            if (ultraHdrHlg && mimeType == MediaFormat.MIMETYPE_VIDEO_HEVC) {
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            } else {
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            }
         }
 
         val audioExtractor = MediaExtractor()
@@ -76,35 +183,36 @@ class VideoMuxerEncoder(private val context: Context) {
             audioSourceFormat = null
         }
 
-        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val encoder = MediaCodec.createEncoderByType(mimeType)
         val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         muxer.setOrientationHint(rotationDegrees)
 
+        var inputSurface: android.view.Surface? = null
+        var eglRenderer: EglVideoSurfaceRenderer? = null
         var muxerVideoTrack = -1
         var muxerAudioTrack = -1
         var muxerStarted = false
         var wroteAnyVideoSample = false
-
         val bufferInfo = MediaCodec.BufferInfo()
-        val pixels = IntArray(encWidth * encHeight)
 
         try {
             encoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            inputSurface = encoder.createInputSurface()
+            eglRenderer = EglVideoSurfaceRenderer(
+                surface = inputSurface,
+                outputWidth = encWidth,
+                outputHeight = encHeight,
+                enableUltraHdrHlg = ultraHdrHlg,
+                enableSharpening = enableSharpening
+            )
             encoder.start()
 
             fun drainEncoder(endOfStream: Boolean) {
-                var eosQueued = !endOfStream
+                if (endOfStream) {
+                    encoder.signalEndOfInputStream()
+                }
                 var tryAgainCount = 0
-
                 while (true) {
-                    if (!eosQueued) {
-                        val eosIdx = encoder.dequeueInputBuffer(TIMEOUT_US)
-                        if (eosIdx >= 0) {
-                            encoder.queueInputBuffer(eosIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            eosQueued = true
-                        }
-                    }
-
                     val outIdx = encoder.dequeueOutputBuffer(bufferInfo, TIMEOUT_US)
                     when {
                         outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
@@ -150,16 +258,9 @@ class VideoMuxerEncoder(private val context: Context) {
             var lastPtsUs = -1L
             for ((index, frame) in frames.withIndex()) {
                 if (!isActive) break
+                if (!frame.file.exists()) continue
 
-                val decoded = BitmapFactory.decodeFile(frame.file.absolutePath)
-                    ?: continue
-                val sized = if (decoded.width != encWidth || decoded.height != encHeight) {
-                    Bitmap.createScaledBitmap(decoded, encWidth, encHeight, true).also { decoded.recycle() }
-                } else {
-                    decoded
-                }
-
-                // Ensure strictly monotonic PTS
+                val decoded = BitmapFactory.decodeFile(frame.file.absolutePath) ?: continue
                 val safePtsUs = if (frame.ptsUs <= lastPtsUs) {
                     lastPtsUs + (1_000_000L / targetFps.coerceAtLeast(1))
                 } else {
@@ -167,35 +268,11 @@ class VideoMuxerEncoder(private val context: Context) {
                 }
                 lastPtsUs = safePtsUs
 
-                var submitted = false
-                var inputRetry = 0
-                while (!submitted && isActive && inputRetry < 200) {
-                    val inIdx = encoder.dequeueInputBuffer(TIMEOUT_US)
-                    if (inIdx >= 0) {
-                        val inputImage = runCatching { encoder.getInputImage(inIdx) }.getOrNull()
-                        if (inputImage != null) {
-                            fillImageFromBitmap(sized, encWidth, encHeight, pixels, inputImage)
-                            val yuvByteCount = encWidth * encHeight * 3 / 2
-                            encoder.queueInputBuffer(inIdx, 0, yuvByteCount, safePtsUs, 0)
-                        } else {
-                            val inBuf = encoder.getInputBuffer(inIdx)
-                            if (inBuf != null) {
-                                val nv12 = bitmapToNv12(sized, encWidth, encHeight, pixels)
-                                inBuf.clear()
-                                val writeLen = minOf(nv12.size, inBuf.remaining())
-                                inBuf.put(nv12, 0, writeLen)
-                                encoder.queueInputBuffer(inIdx, 0, writeLen, safePtsUs, 0)
-                            }
-                        }
-                        submitted = true
-                    } else {
-                        inputRetry++
-                        drainEncoder(false)
-                    }
-                }
+                eglRenderer.renderFrame(decoded, safePtsUs)
+                decoded.recycle()
 
-                sized.recycle()
-                if (frame.deleteAfterEncode) {
+                // Only delete frame files on the final non-retry pass (when we know EGL/encoder succeeded)
+                if (deleteAfterEncode && frame.deleteAfterEncode && !ultraHdrHlg) {
                     runCatching { frame.file.delete() }
                 }
 
@@ -238,6 +315,8 @@ class VideoMuxerEncoder(private val context: Context) {
                 }
             }
         } finally {
+            runCatching { eglRenderer?.close() }
+            runCatching { inputSurface?.release() }
             runCatching { encoder.stop() }
             runCatching { encoder.release() }
             runCatching { if (muxerStarted && wroteAnyVideoSample) muxer.stop() }
@@ -248,114 +327,36 @@ class VideoMuxerEncoder(private val context: Context) {
         require(wroteAnyVideoSample && outputFile.exists() && outputFile.length() > 0L) {
             "動画エンコード出力が空になりました"
         }
-        outputFile
+
+        EncodeResult(
+            outputFile = outputFile,
+            actualWidth = encWidth,
+            actualHeight = encHeight,
+            usedUltraHdrHlg = ultraHdrHlg,
+            codecMime = mimeType
+        )
     }
 
-    private fun fillImageFromBitmap(
-        bitmap: Bitmap,
+    private fun align16(value: Int): Int = ((value + 8) / 16) * 16
+
+    private fun estimateBitrate(
         width: Int,
         height: Int,
-        pixels: IntArray,
-        image: Image
-    ) {
-        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-        val yPlane = image.planes[0]
-        val uPlane = image.planes[1]
-        val vPlane = image.planes[2]
-
-        val yBuf = yPlane.buffer.duplicate()
-        val uBuf = uPlane.buffer.duplicate()
-        val vBuf = vPlane.buffer.duplicate()
-
-        if (yBuf.isReadOnly || uBuf.isReadOnly || vBuf.isReadOnly) {
-            throw IllegalStateException("Encoder input Image buffer is read-only")
-        }
-
-        val yLimit = yBuf.limit()
-        val uLimit = uBuf.limit()
-        val vLimit = vBuf.limit()
-
-        val yRowStride = yPlane.rowStride
-        val yPixelStride = yPlane.pixelStride
-        val uRowStride = uPlane.rowStride
-        val uPixelStride = uPlane.pixelStride
-        val vRowStride = vPlane.rowStride
-        val vPixelStride = vPlane.pixelStride
-
-        for (j in 0 until height) {
-            val rowOff = j * width
-            val yOutRow = j * yRowStride
-            val uvRow = j ushr 1
-            val uOutRow = uvRow * uRowStride
-            val vOutRow = uvRow * vRowStride
-
-            for (i in 0 until width) {
-                val p = pixels[rowOff + i]
-                val r = (p ushr 16) and 0xFF
-                val g = (p ushr 8) and 0xFF
-                val b = p and 0xFF
-
-                val yIdx = yOutRow + i * yPixelStride
-                if (yIdx in 0 until yLimit) {
-                    val y = ((66 * r + 129 * g + 25 * b + 128) ushr 8) + 16
-                    yBuf.put(yIdx, y.coerceIn(0, 255).toByte())
-                }
-
-                if ((j and 1) == 0 && (i and 1) == 0) {
-                    val uvCol = i ushr 1
-                    val uIdx = uOutRow + uvCol * uPixelStride
-                    val vIdx = vOutRow + uvCol * vPixelStride
-                    if (uIdx in 0 until uLimit) {
-                        val u = ((-38 * r - 74 * g + 112 * b + 128) ushr 8) + 128
-                        uBuf.put(uIdx, u.coerceIn(0, 255).toByte())
-                    }
-                    if (vIdx in 0 until vLimit) {
-                        val v = ((112 * r - 94 * g - 18 * b + 128) ushr 8) + 128
-                        vBuf.put(vIdx, v.coerceIn(0, 255).toByte())
-                    }
-                }
-            }
-        }
-    }
-
-    private fun bitmapToNv12(
-        bitmap: Bitmap,
-        width: Int,
-        height: Int,
-        pixels: IntArray
-    ): ByteArray {
-        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-        val ySize = width * height
-        val out = ByteArray(ySize + ySize / 2)
-        var yPos = 0
-        var uvPos = ySize
-        for (j in 0 until height) {
-            for (i in 0 until width) {
-                val p = pixels[j * width + i]
-                val r = (p ushr 16) and 0xFF
-                val g = (p ushr 8) and 0xFF
-                val b = p and 0xFF
-                val y = ((66 * r + 129 * g + 25 * b + 128) ushr 8) + 16
-                out[yPos++] = y.coerceIn(0, 255).toByte()
-                if ((j and 1) == 0 && (i and 1) == 0 && uvPos + 1 < out.size) {
-                    val u = ((-38 * r - 74 * g + 112 * b + 128) ushr 8) + 128
-                    val v = ((112 * r - 94 * g - 18 * b + 128) ushr 8) + 128
-                    out[uvPos++] = u.coerceIn(0, 255).toByte()
-                    out[uvPos++] = v.coerceIn(0, 255).toByte()
-                }
-            }
-        }
-        return out
-    }
-
-    private fun estimateBitrate(width: Int, height: Int, fps: Int): Int {
+        fps: Int,
+        isHevc: Boolean,
+        isHdr10: Boolean
+    ): Int {
         val pixels = width.toLong() * height.toLong()
-        val base = when {
-            pixels >= 1920L * 1080L -> 12_000_000
-            pixels >= 1280L * 720L -> 7_000_000
-            else -> 3_500_000
+        var base = when {
+            pixels >= 3840L * 2160L -> if (isHevc) 38_000_000 else 50_000_000
+            pixels >= 2560L * 1440L -> if (isHevc) 22_000_000 else 30_000_000
+            pixels >= 1920L * 1080L -> if (isHevc) 12_000_000 else 16_000_000
+            pixels >= 1280L * 720L -> if (isHevc) 7_000_000 else 9_000_000
+            else -> 4_000_000
         }
-        return if (fps >= 90) (base * 1.35f).toInt() else base
+        if (fps >= 90) base = (base * 1.3f).toInt()
+        if (isHdr10) base = (base * 1.2f).toInt()
+        return base
     }
 
     companion object {

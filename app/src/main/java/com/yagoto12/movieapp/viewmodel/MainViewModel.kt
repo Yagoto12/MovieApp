@@ -12,6 +12,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.yagoto12.movieapp.distributed.DistributedCoordinator
 import com.yagoto12.movieapp.distributed.JobProgressState
+import com.yagoto12.movieapp.distributed.OutputResolution
 import com.yagoto12.movieapp.distributed.TargetFps
 import com.yagoto12.movieapp.distributed.WorkerProcessor
 import com.yagoto12.movieapp.distributed.WorkerRuntimeState
@@ -29,7 +30,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.io.FileOutputStream
@@ -45,6 +45,8 @@ data class MainUiState(
     val nearbyState: NearbyConnectionState = NearbyConnectionState(),
     val selectedVideo: VideoInfo? = null,
     val targetFps: TargetFps = TargetFps.FPS_60,
+    val outputResolution: OutputResolution = OutputResolution.ORIGINAL,
+    val enableUltraHdr: Boolean = false,
     val selectedEngine: InterpolatorEngineType = InterpolatorEngineType.ALPHA_BLEND,
     val jobProgress: JobProgressState = JobProgressState(),
     val workerState: WorkerRuntimeState = WorkerRuntimeState(),
@@ -61,20 +63,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val roleFlow = MutableStateFlow(DeviceRole.HOST)
     private val selectedVideoFlow = MutableStateFlow<VideoInfo?>(null)
     private val targetFpsFlow = MutableStateFlow(TargetFps.FPS_60)
+    private val outputResolutionFlow = MutableStateFlow(OutputResolution.ORIGINAL)
+    private val ultraHdrFlow = MutableStateFlow(false)
     private val engineFlow = MutableStateFlow(InterpolatorEngineType.ALPHA_BLEND)
     private val diagnosticLogFlow = MutableStateFlow<String?>(null)
     private val runningDiagnosticFlow = MutableStateFlow(false)
 
     private var pendingTestDeferred: CompletableDeferred<NearbyMessage.FrameResultHeader>? = null
 
+    private val outputConfigFlow = combine(
+        targetFpsFlow,
+        outputResolutionFlow,
+        ultraHdrFlow,
+        engineFlow
+    ) { fps, res, hdr, engine ->
+        OutputConfig(fps, res, hdr, engine)
+    }
+
     private val coreSelectionFlow = combine(
         roleFlow,
         selectedVideoFlow,
-        targetFpsFlow,
-        engineFlow,
+        outputConfigFlow,
         diagnosticLogFlow
-    ) { role, video, fps, engine, diag ->
-        CoreSelection(role, video, fps, engine, diag)
+    ) { role, video, config, diag ->
+        CoreSelection(role, video, config, diag)
     }
 
     val uiState: StateFlow<MainUiState> = combine(
@@ -89,8 +101,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             localDeviceName = nearby.localDeviceName,
             nearbyState = nearbyState,
             selectedVideo = core.video,
-            targetFps = core.fps,
-            selectedEngine = core.engine,
+            targetFps = core.config.fps,
+            outputResolution = core.config.resolution,
+            enableUltraHdr = core.config.ultraHdr,
+            selectedEngine = core.config.engine,
             jobProgress = jobProgress,
             workerState = workerState,
             diagnosticLog = core.diagLog,
@@ -189,6 +203,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectOutputResolution(resolution: OutputResolution) {
+        if (!coordinator.progress.value.isRunning) {
+            outputResolutionFlow.value = resolution
+        }
+    }
+
+    fun setUltraHdrEnabled(enabled: Boolean) {
+        if (!coordinator.progress.value.isRunning) {
+            ultraHdrFlow.value = enabled
+        }
+    }
+
     fun selectEngine(engine: InterpolatorEngineType) {
         if (!coordinator.progress.value.isRunning) {
             engineFlow.value = engine
@@ -280,7 +306,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             scope = viewModelScope,
             videoInfo = video,
             targetFps = targetFpsFlow.value,
-            engineType = engineFlow.value
+            engineType = engineFlow.value,
+            outputResolution = outputResolutionFlow.value,
+            enableUltraHdr = ultraHdrFlow.value
         )
     }
 
@@ -314,11 +342,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         nearby.stopAll()
     }
 
+    private data class OutputConfig(
+        val fps: TargetFps,
+        val resolution: OutputResolution,
+        val ultraHdr: Boolean,
+        val engine: InterpolatorEngineType
+    )
+
     private data class CoreSelection(
         val role: DeviceRole,
         val video: VideoInfo?,
-        val fps: TargetFps,
-        val engine: InterpolatorEngineType,
+        val config: OutputConfig,
         val diagLog: String?
     )
 }
