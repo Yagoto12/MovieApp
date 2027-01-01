@@ -36,18 +36,18 @@ object VideoMetadataReader {
         var hasAudio = false
 
         val retriever = MediaMetadataRetriever()
-        try {
+        runCatching {
             retriever.setDataSource(context, uri)
             width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
             height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
             durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
             rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-        } finally {
+        }.also {
             runCatching { retriever.release() }
         }
 
         val extractor = MediaExtractor()
-        try {
+        runCatching {
             extractor.setDataSource(context, uri, null)
             for (i in 0 until extractor.trackCount) {
                 val format = extractor.getTrackFormat(i)
@@ -73,11 +73,11 @@ object VideoMetadataReader {
                     hasAudio = true
                 }
             }
-        } finally {
+        }.also {
             runCatching { extractor.release() }
         }
 
-        val safeFps = if (sourceFps > 1f) sourceFps else 30f
+        val safeFps = if (sourceFps in 1f..240f) sourceFps else 30f
         val estimatedFrames = ((durationMs / 1000.0) * safeFps).toInt().coerceAtLeast(2)
 
         return VideoInfo(

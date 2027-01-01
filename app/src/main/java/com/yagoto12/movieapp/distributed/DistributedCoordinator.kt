@@ -2,14 +2,12 @@ package com.yagoto12.movieapp.distributed
 
 import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
-import androidx.core.content.ContextCompat
 import com.yagoto12.movieapp.interpolation.InterpolatorEngineType
 import com.yagoto12.movieapp.interpolation.InterpolatorFactory
 import com.yagoto12.movieapp.nearby.NearbyConnectionManager
@@ -88,7 +86,14 @@ class DistributedCoordinator(
             val interpolator = InterpolatorFactory.create(context, engineType)
 
             try {
-                updateForegroundNotification("フレーム抽出中", videoInfo.displayName, 0, 100, true)
+                InterpolationForegroundService.start(
+                    context,
+                    "フレーム抽出中",
+                    videoInfo.displayName,
+                    0,
+                    100,
+                    true
+                )
                 _progress.value = JobProgressState(
                     phase = JobPhase.EXTRACTING,
                     totalEstimatedFrames = videoInfo.estimatedFrameCount,
@@ -104,7 +109,11 @@ class DistributedCoordinator(
                 val extractor = VideoFrameExtractor(context)
                 val extractedFrames = extractor.extractFrames(
                     uri = videoInfo.uri,
-                    outputDir = srcDir
+                    outputDir = srcDir,
+                    targetWidth = videoInfo.width,
+                    targetHeight = videoInfo.height,
+                    durationMs = videoInfo.durationMs,
+                    sourceFps = videoInfo.sourceFps
                 ) { frame ->
                     if (frame.index % 5 == 0) {
                         val est = maxOf(videoInfo.estimatedFrameCount, frame.index + 1)
@@ -115,7 +124,14 @@ class DistributedCoordinator(
                             statusDetail = "フレーム抽出: ${frame.index + 1} 枚"
                         )
                         val pct = ((frame.index + 1) * 20 / est).coerceIn(0, 20)
-                        updateForegroundNotification("フレーム抽出中", "${frame.index + 1} 枚展開済み", pct, 100, false)
+                        InterpolationForegroundService.updateNotification(
+                            context,
+                            "フレーム抽出中",
+                            "${frame.index + 1} 枚展開済み",
+                            pct,
+                            100,
+                            false
+                        )
                     }
                 }
 
@@ -183,7 +199,8 @@ class DistributedCoordinator(
                             (if (rq > 0) " / 再割当:$rq" else "") + ")"
                     )
                     val pct = 20 + (done * 60 / totalTasks.coerceAtLeast(1))
-                    updateForegroundNotification(
+                    InterpolationForegroundService.updateNotification(
+                        context,
                         "分散フレーム補間中 (${targetFps.label})",
                         "完了 $done/$totalTasks (親:$hc 子:$wc)",
                         pct.coerceIn(20, 80),
@@ -205,14 +222,16 @@ class DistributedCoordinator(
                 }
 
                 // 3. Asymmetric parallel workers:
-                //    - 2 local Host coroutines (Pixel 8a Tensor G3 handles ~60-70% load)
-                //    - 1 remote Worker dispatcher coroutine (strictly batch size = 1 in-flight)
+                //    - Host runs 2 coroutines for lightweight AlphaBlend or <720p, or 1 coroutine for heavy engines at >=720p to prevent OOM
+                //    - Remote Worker dispatcher runs only when connected (strictly batch size = 1 in-flight)
+                val isHighRes = videoInfo.width.toLong() * videoInfo.height.toLong() >= 1280L * 720L
+                val hostConcurrency = if (engineType == InterpolatorEngineType.ALPHA_BLEND || !isHighRes) 2 else 1
+                val workerConnectedAtStart = nearby.isConnected
+
                 coroutineScope {
-                    val hostWorkers = List(2) { workerIdx ->
+                    val hostWorkers = List(hostConcurrency) { workerIdx ->
                         launch(Dispatchers.Default) {
                             while (isActive) {
-                                // Gentle pacing when Worker is connected & behind target 35% share,
-                                // while never stalling if Host can finish faster.
                                 val task = queueMutex.withLock {
                                     if (taskQueue.isEmpty()) null else taskQueue.removeFirst()
                                 } ?: break
@@ -249,10 +268,9 @@ class DistributedCoordinator(
                         }
                     }
 
-                    val remoteWorkerDispatcher = launch(Dispatchers.IO) {
+                    val remoteWorkerDispatcher = if (workerConnectedAtStart) launch(Dispatchers.IO) {
                         while (isActive) {
                             if (!nearby.isConnected) {
-                                // Check if queue is already empty; if not, wait briefly in case Worker reconnects
                                 val empty = queueMutex.withLock { taskQueue.isEmpty() }
                                 if (empty) break
                                 delay(350L)
@@ -309,10 +327,10 @@ class DistributedCoordinator(
                                 pendingRemoteResults.remove(task.taskId)
                             }
                         }
-                    }
+                    } else null
 
                     hostWorkers.forEach { it.join() }
-                    remoteWorkerDispatcher.join()
+                    remoteWorkerDispatcher?.join()
                 }
 
                 // 4. Assemble ordered frame timeline with exact interpolated PTS
@@ -377,7 +395,8 @@ class DistributedCoordinator(
                             statusDetail = "エンコード中: $encoded / $total フレーム"
                         )
                         val pct = 80 + (encoded * 20 / total.coerceAtLeast(1))
-                        updateForegroundNotification(
+                        InterpolationForegroundService.updateNotification(
+                            context,
                             "動画書き出し中 (${targetFps.label})",
                             "エンコード $encoded / $total",
                             pct.coerceIn(80, 100),
@@ -396,7 +415,7 @@ class DistributedCoordinator(
                     outputVideoPath = outFile.absolutePath,
                     savedGalleryUri = galleryUri,
                     elapsedMs = finalElapsed,
-                    statusDetail = "完了！${targetFps.label} 動画を保存しました (${finalElapsed / 1000.0}秒)"
+                    statusDetail = "完了！${targetFps.label} 動画を保存しました (${String.format(Locale.US, "%.1f", finalElapsed / 1000.0)}秒)"
                 )
                 if (nearby.isConnected) {
                     nearby.sendMessage(NearbyMessage.JobControl(NearbyMessage.ACTION_COMPLETE, outFile.name))
@@ -411,16 +430,17 @@ class DistributedCoordinator(
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "Distributed interpolation failed", t)
+                val detail = "${t.javaClass.simpleName}: ${t.localizedMessage ?: "原因不明"}"
                 _progress.value = _progress.value.copy(
                     phase = JobPhase.FAILED,
-                    errorMessage = t.localizedMessage ?: t.javaClass.simpleName,
-                    statusDetail = "エラー: ${t.localizedMessage}"
+                    errorMessage = detail + "\n" + t.stackTraceToString().take(800),
+                    statusDetail = "エラー: $detail"
                 )
             } finally {
                 interpolator.close()
                 workRoot.deleteRecursively()
                 nearby.cleanupTempFiles()
-                stopForegroundNotification()
+                InterpolationForegroundService.stop(context)
             }
         }
     }
@@ -430,7 +450,7 @@ class DistributedCoordinator(
         currentJob = null
         pendingRemoteResults.values.forEach { it.cancel() }
         pendingRemoteResults.clear()
-        stopForegroundNotification()
+        InterpolationForegroundService.stop(context)
     }
 
     fun resetState() {
@@ -463,31 +483,6 @@ class DistributedCoordinator(
             }
             uri
         }.getOrNull()
-    }
-
-    private fun updateForegroundNotification(
-        title: String,
-        text: String,
-        progress: Int,
-        max: Int,
-        indeterminate: Boolean
-    ) {
-        val intent = Intent(context, InterpolationForegroundService::class.java).apply {
-            action = InterpolationForegroundService.ACTION_UPDATE
-            putExtra(InterpolationForegroundService.EXTRA_TITLE, title)
-            putExtra(InterpolationForegroundService.EXTRA_TEXT, text)
-            putExtra(InterpolationForegroundService.EXTRA_PROGRESS, progress)
-            putExtra(InterpolationForegroundService.EXTRA_MAX, max)
-            putExtra(InterpolationForegroundService.EXTRA_INDETERMINATE, indeterminate)
-        }
-        runCatching { ContextCompat.startForegroundService(context, intent) }
-    }
-
-    private fun stopForegroundNotification() {
-        val intent = Intent(context, InterpolationForegroundService::class.java).apply {
-            action = InterpolationForegroundService.ACTION_STOP
-        }
-        runCatching { context.startService(intent) }
     }
 
     companion object {

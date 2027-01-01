@@ -2,11 +2,9 @@ package com.yagoto12.movieapp.distributed
 
 import android.app.ActivityManager
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
-import androidx.core.content.ContextCompat
 import com.yagoto12.movieapp.interpolation.FrameInterpolator
 import com.yagoto12.movieapp.interpolation.InterpolatorFactory
 import com.yagoto12.movieapp.nearby.NearbyConnectionManager
@@ -238,22 +236,11 @@ class WorkerProcessor(
         max: Int,
         indeterminate: Boolean
     ) {
-        val intent = Intent(context, InterpolationForegroundService::class.java).apply {
-            action = InterpolationForegroundService.ACTION_UPDATE
-            putExtra(InterpolationForegroundService.EXTRA_TITLE, title)
-            putExtra(InterpolationForegroundService.EXTRA_TEXT, text)
-            putExtra(InterpolationForegroundService.EXTRA_PROGRESS, progress)
-            putExtra(InterpolationForegroundService.EXTRA_MAX, max)
-            putExtra(InterpolationForegroundService.EXTRA_INDETERMINATE, indeterminate)
-        }
-        runCatching { ContextCompat.startForegroundService(context, intent) }
+        InterpolationForegroundService.start(context, title, text, progress, max, indeterminate)
     }
 
     private fun stopForegroundNotification() {
-        val intent = Intent(context, InterpolationForegroundService::class.java).apply {
-            action = InterpolationForegroundService.ACTION_STOP
-        }
-        runCatching { context.startService(intent) }
+        InterpolationForegroundService.stop(context)
     }
 
     companion object {

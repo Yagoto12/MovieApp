@@ -366,7 +366,7 @@ fun HostPanel(
         // 3. Expressive Live Progress & Asymmetric Load Balance Card
         AnimatedVisibility(
             visible = job.phase != JobPhase.IDLE,
-            enter = fadeIn(spring()) + expandVertically(spring(dampingRatio = Spring.DampingRatioLowBouncy)),
+            enter = fadeIn(spring()) + expandVertically(spring(dampingRatio = Spring.DampingRatioNoBouncy)),
             exit = fadeOut() + shrinkVertically()
         ) {
             HostProgressCard(
@@ -383,26 +383,36 @@ private fun HostProgressCard(
     onShareOutput: (String) -> Unit
 ) {
     val job = state.jobProgress
+    val safeTarget = job.overallProgress.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
     val animatedProgress by animateFloatAsState(
-        targetValue = job.overallProgress,
+        targetValue = safeTarget,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioNoBouncy,
             stiffness = Spring.StiffnessLow
         ),
         label = "overall_progress"
     )
+    val clampedProgress = animatedProgress.takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
+    val safeHostTarget = job.hostShareRatio.takeIf { it.isFinite() }?.coerceIn(0.08f, 0.92f) ?: 0.65f
     val animatedHostShare by animateFloatAsState(
-        targetValue = job.hostShareRatio.coerceIn(0.08f, 0.92f),
+        targetValue = safeHostTarget,
         animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
+            dampingRatio = Spring.DampingRatioNoBouncy,
             stiffness = Spring.StiffnessLow
         ),
         label = "host_share"
     )
+    val clampedHostShare = animatedHostShare.takeIf { it.isFinite() }?.coerceIn(0.08f, 0.92f) ?: 0.65f
 
     Card(
         shape = RoundedCornerShape(28.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+        colors = CardDefaults.cardColors(
+            containerColor = if (job.phase == JobPhase.FAILED) {
+                MaterialTheme.colorScheme.errorContainer
+            } else {
+                MaterialTheme.colorScheme.secondaryContainer
+            }
+        )
     ) {
         Column(
             modifier = Modifier.padding(20.dp),
@@ -417,26 +427,52 @@ private fun HostProgressCard(
                     Text(
                         text = job.phase.label,
                         style = MaterialTheme.typography.titleLarge,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                        color = if (job.phase == JobPhase.FAILED) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        }
                     )
                     Text(
                         text = job.statusDetail,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                        color = if (job.phase == JobPhase.FAILED) {
+                            MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.9f)
+                        } else {
+                            MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                        }
                     )
                 }
                 Text(
-                    text = "${(animatedProgress * 100).roundToInt()}%",
+                    text = "${(clampedProgress * 100).roundToInt()}%",
                     style = MaterialTheme.typography.displaySmall,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                    color = if (job.phase == JobPhase.FAILED) {
+                        MaterialTheme.colorScheme.onErrorContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSecondaryContainer
+                    }
                 )
             }
 
-            // Material 3 Expressive Wavy Progress Indicator
-            LinearWavyProgressIndicator(
-                progress = { animatedProgress },
-                modifier = Modifier.fillMaxWidth()
-            )
+            if (job.phase != JobPhase.FAILED) {
+                // Material 3 Expressive Wavy Progress Indicator
+                LinearWavyProgressIndicator(
+                    progress = { clampedProgress },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else if (!job.errorMessage.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = job.errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
 
             // Asymmetric Load Balance Visualizer (Host ~65% vs Worker ~35%)
             val totalInterp = job.hostCompletedCount + job.workerCompletedCount
@@ -465,13 +501,13 @@ private fun HostProgressCard(
                     ) {
                         Box(
                             modifier = Modifier
-                                .weight(animatedHostShare)
+                                .weight(clampedHostShare)
                                 .height(14.dp)
                                 .background(MaterialTheme.colorScheme.primary)
                         )
                         Box(
                             modifier = Modifier
-                                .weight(1f - animatedHostShare)
+                                .weight(1f - clampedHostShare)
                                 .height(14.dp)
                                 .background(MaterialTheme.colorScheme.tertiary)
                         )

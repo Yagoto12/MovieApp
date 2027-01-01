@@ -23,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Security
@@ -31,6 +32,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -43,8 +45,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import com.yagoto12.movieapp.MovieAppApplication
 import com.yagoto12.movieapp.ui.permissions.PermissionHelper
 import com.yagoto12.movieapp.viewmodel.DeviceRole
 import com.yagoto12.movieapp.viewmodel.MainViewModel
@@ -52,8 +57,10 @@ import com.yagoto12.movieapp.viewmodel.MainViewModel
 @Composable
 fun MainScreen(viewModel: MainViewModel) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val state by viewModel.uiState.collectAsState()
     var missingPermissions by remember { mutableStateOf(PermissionHelper.missingPermissions(context)) }
+    var lastCrashReport by remember { mutableStateOf(MovieAppApplication.readLastCrash(context)) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -91,10 +98,59 @@ fun MainScreen(viewModel: MainViewModel) {
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
-                text = "端末: ${state.localDeviceName} • オフラインP2P分散フレーム補間",
+                text = "端末: ${state.localDeviceName} • オフラインP2P分散フレーム補間 (v1.0.1)",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+
+        // Previous Crash Report Card (if any)
+        lastCrashReport?.let { crashText ->
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.BugReport,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "前回のクラッシュログ",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                    Text(
+                        text = crashText.take(600),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { clipboard.setText(AnnotatedString(crashText)) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("コピー")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                MovieAppApplication.clearLastCrash(context)
+                                lastCrashReport = null
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("閉じる")
+                        }
+                    }
+                }
+            }
         }
 
         // One-tap Host / Worker Mode Switcher

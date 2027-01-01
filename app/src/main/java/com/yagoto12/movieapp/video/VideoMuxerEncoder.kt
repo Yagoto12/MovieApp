@@ -10,6 +10,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
@@ -44,8 +45,8 @@ class VideoMuxerEncoder(private val context: Context) {
         if (outputFile.exists()) outputFile.delete()
 
         // AVC encoders require even dimensions
-        val encWidth = width and 1.inv()
-        val encHeight = height and 1.inv()
+        val encWidth = (width and 1.inv()).coerceAtLeast(16)
+        val encHeight = (height and 1.inv()).coerceAtLeast(16)
 
         val bitrate = estimateBitrate(encWidth, encHeight, targetFps)
         val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encWidth, encHeight).apply {
@@ -69,7 +70,8 @@ class VideoMuxerEncoder(private val context: Context) {
                     break
                 }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "Audio extraction unavailable; continuing video-only: ${t.message}")
             audioTrackSourceIndex = -1
             audioSourceFormat = null
         }
@@ -81,6 +83,7 @@ class VideoMuxerEncoder(private val context: Context) {
         var muxerVideoTrack = -1
         var muxerAudioTrack = -1
         var muxerStarted = false
+        var wroteAnyVideoSample = false
 
         val bufferInfo = MediaCodec.BufferInfo()
         val pixels = IntArray(encWidth * encHeight)
@@ -90,19 +93,30 @@ class VideoMuxerEncoder(private val context: Context) {
             encoder.start()
 
             fun drainEncoder(endOfStream: Boolean) {
-                if (endOfStream) {
-                    val eosIdx = encoder.dequeueInputBuffer(TIMEOUT_US)
-                    if (eosIdx >= 0) {
-                        encoder.queueInputBuffer(eosIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                    }
-                }
+                var eosQueued = !endOfStream
+                var tryAgainCount = 0
+
                 while (true) {
+                    if (!eosQueued) {
+                        val eosIdx = encoder.dequeueInputBuffer(TIMEOUT_US)
+                        if (eosIdx >= 0) {
+                            encoder.queueInputBuffer(eosIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            eosQueued = true
+                        }
+                    }
+
                     val outIdx = encoder.dequeueOutputBuffer(bufferInfo, TIMEOUT_US)
                     when {
                         outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                            tryAgainCount++
                             if (!endOfStream) break
+                            if (tryAgainCount > MAX_EOS_DRAIN_RETRIES) {
+                                Log.w(TAG, "Encoder EOS drain timed out after $tryAgainCount retries")
+                                break
+                            }
                         }
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            tryAgainCount = 0
                             if (!muxerStarted) {
                                 muxerVideoTrack = muxer.addTrack(encoder.outputFormat)
                                 if (audioSourceFormat != null) {
@@ -113,6 +127,7 @@ class VideoMuxerEncoder(private val context: Context) {
                             }
                         }
                         outIdx >= 0 -> {
+                            tryAgainCount = 0
                             val outBuf = encoder.getOutputBuffer(outIdx)
                             if (outBuf != null && bufferInfo.size > 0 &&
                                 (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
@@ -121,6 +136,7 @@ class VideoMuxerEncoder(private val context: Context) {
                                 outBuf.position(bufferInfo.offset)
                                 outBuf.limit(bufferInfo.offset + bufferInfo.size)
                                 muxer.writeSampleData(muxerVideoTrack, outBuf, bufferInfo)
+                                wroteAnyVideoSample = true
                             }
                             encoder.releaseOutputBuffer(outIdx, false)
                             if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -144,28 +160,36 @@ class VideoMuxerEncoder(private val context: Context) {
                 }
 
                 // Ensure strictly monotonic PTS
-                val safePtsUs = if (frame.ptsUs <= lastPtsUs) lastPtsUs + (1_000_000L / targetFps) else frame.ptsUs
+                val safePtsUs = if (frame.ptsUs <= lastPtsUs) {
+                    lastPtsUs + (1_000_000L / targetFps.coerceAtLeast(1))
+                } else {
+                    frame.ptsUs.coerceAtLeast(0L)
+                }
                 lastPtsUs = safePtsUs
 
                 var submitted = false
-                while (!submitted && isActive) {
+                var inputRetry = 0
+                while (!submitted && isActive && inputRetry < 200) {
                     val inIdx = encoder.dequeueInputBuffer(TIMEOUT_US)
                     if (inIdx >= 0) {
-                        val inputImage = encoder.getInputImage(inIdx)
+                        val inputImage = runCatching { encoder.getInputImage(inIdx) }.getOrNull()
                         if (inputImage != null) {
                             fillImageFromBitmap(sized, encWidth, encHeight, pixels, inputImage)
                             val yuvByteCount = encWidth * encHeight * 3 / 2
                             encoder.queueInputBuffer(inIdx, 0, yuvByteCount, safePtsUs, 0)
                         } else {
-                            // Fallback if device encoder doesn't return Image
-                            val inBuf = encoder.getInputBuffer(inIdx)!!
-                            val nv12 = bitmapToNv12(sized, encWidth, encHeight, pixels)
-                            inBuf.clear()
-                            inBuf.put(nv12)
-                            encoder.queueInputBuffer(inIdx, 0, nv12.size, safePtsUs, 0)
+                            val inBuf = encoder.getInputBuffer(inIdx)
+                            if (inBuf != null) {
+                                val nv12 = bitmapToNv12(sized, encWidth, encHeight, pixels)
+                                inBuf.clear()
+                                val writeLen = minOf(nv12.size, inBuf.remaining())
+                                inBuf.put(nv12, 0, writeLen)
+                                encoder.queueInputBuffer(inIdx, 0, writeLen, safePtsUs, 0)
+                            }
                         }
                         submitted = true
                     } else {
+                        inputRetry++
                         drainEncoder(false)
                     }
                 }
@@ -182,29 +206,48 @@ class VideoMuxerEncoder(private val context: Context) {
             drainEncoder(true)
 
             // Lossless audio track passthrough muxing
-            if (muxerStarted && muxerAudioTrack >= 0 && audioTrackSourceIndex >= 0) {
-                audioExtractor.selectTrack(audioTrackSourceIndex)
-                val audioBuffer = ByteBuffer.allocate(256 * 1024)
-                val audioInfo = MediaCodec.BufferInfo()
-                while (isActive) {
-                    audioInfo.offset = 0
-                    val sampleSize = audioExtractor.readSampleData(audioBuffer, 0)
-                    if (sampleSize < 0) break
-                    audioInfo.size = sampleSize
-                    audioInfo.presentationTimeUs = audioExtractor.sampleTime
-                    audioInfo.flags = audioExtractor.sampleFlags
-                    muxer.writeSampleData(muxerAudioTrack, audioBuffer, audioInfo)
-                    audioExtractor.advance()
+            if (muxerStarted && wroteAnyVideoSample && muxerAudioTrack >= 0 && audioTrackSourceIndex >= 0) {
+                runCatching {
+                    audioExtractor.selectTrack(audioTrackSourceIndex)
+                    val maxInput = audioSourceFormat?.let { fmt ->
+                        if (fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                            fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
+                        } else 0
+                    } ?: 0
+                    val audioBuffer = ByteBuffer.allocate(maxOf(512 * 1024, maxInput))
+                    val audioInfo = MediaCodec.BufferInfo()
+                    var lastAudioPts = -1L
+
+                    while (isActive) {
+                        audioBuffer.clear()
+                        audioInfo.offset = 0
+                        val sampleSize = audioExtractor.readSampleData(audioBuffer, 0)
+                        if (sampleSize < 0) break
+                        val sampleTime = audioExtractor.sampleTime
+                        if (sampleTime >= 0L && sampleTime >= lastAudioPts) {
+                            audioInfo.size = sampleSize
+                            audioInfo.presentationTimeUs = sampleTime
+                            audioInfo.flags = audioExtractor.sampleFlags
+                            muxer.writeSampleData(muxerAudioTrack, audioBuffer, audioInfo)
+                            lastAudioPts = sampleTime
+                        }
+                        audioExtractor.advance()
+                    }
+                }.onFailure { t ->
+                    Log.w(TAG, "Audio muxing warning (video track saved): ${t.message}")
                 }
             }
         } finally {
             runCatching { encoder.stop() }
             runCatching { encoder.release() }
-            runCatching { if (muxerStarted) muxer.stop() }
+            runCatching { if (muxerStarted && wroteAnyVideoSample) muxer.stop() }
             runCatching { muxer.release() }
             runCatching { audioExtractor.release() }
         }
 
+        require(wroteAnyVideoSample && outputFile.exists() && outputFile.length() > 0L) {
+            "動画エンコード出力が空になりました"
+        }
         outputFile
     }
 
@@ -220,9 +263,17 @@ class VideoMuxerEncoder(private val context: Context) {
         val uPlane = image.planes[1]
         val vPlane = image.planes[2]
 
-        val yBuf = yPlane.buffer
-        val uBuf = uPlane.buffer
-        val vBuf = vPlane.buffer
+        val yBuf = yPlane.buffer.duplicate()
+        val uBuf = uPlane.buffer.duplicate()
+        val vBuf = vPlane.buffer.duplicate()
+
+        if (yBuf.isReadOnly || uBuf.isReadOnly || vBuf.isReadOnly) {
+            throw IllegalStateException("Encoder input Image buffer is read-only")
+        }
+
+        val yLimit = yBuf.limit()
+        val uLimit = uBuf.limit()
+        val vLimit = vBuf.limit()
 
         val yRowStride = yPlane.rowStride
         val yPixelStride = yPlane.pixelStride
@@ -244,15 +295,24 @@ class VideoMuxerEncoder(private val context: Context) {
                 val g = (p ushr 8) and 0xFF
                 val b = p and 0xFF
 
-                val y = ((66 * r + 129 * g + 25 * b + 128) ushr 8) + 16
-                yBuf.put(yOutRow + i * yPixelStride, y.coerceIn(0, 255).toByte())
+                val yIdx = yOutRow + i * yPixelStride
+                if (yIdx in 0 until yLimit) {
+                    val y = ((66 * r + 129 * g + 25 * b + 128) ushr 8) + 16
+                    yBuf.put(yIdx, y.coerceIn(0, 255).toByte())
+                }
 
                 if ((j and 1) == 0 && (i and 1) == 0) {
-                    val u = ((-38 * r - 74 * g + 112 * b + 128) ushr 8) + 128
-                    val v = ((112 * r - 94 * g - 18 * b + 128) ushr 8) + 128
                     val uvCol = i ushr 1
-                    uBuf.put(uOutRow + uvCol * uPixelStride, u.coerceIn(0, 255).toByte())
-                    vBuf.put(vOutRow + uvCol * vPixelStride, v.coerceIn(0, 255).toByte())
+                    val uIdx = uOutRow + uvCol * uPixelStride
+                    val vIdx = vOutRow + uvCol * vPixelStride
+                    if (uIdx in 0 until uLimit) {
+                        val u = ((-38 * r - 74 * g + 112 * b + 128) ushr 8) + 128
+                        uBuf.put(uIdx, u.coerceIn(0, 255).toByte())
+                    }
+                    if (vIdx in 0 until vLimit) {
+                        val v = ((112 * r - 94 * g - 18 * b + 128) ushr 8) + 128
+                        vBuf.put(vIdx, v.coerceIn(0, 255).toByte())
+                    }
                 }
             }
         }
@@ -277,7 +337,7 @@ class VideoMuxerEncoder(private val context: Context) {
                 val b = p and 0xFF
                 val y = ((66 * r + 129 * g + 25 * b + 128) ushr 8) + 16
                 out[yPos++] = y.coerceIn(0, 255).toByte()
-                if ((j and 1) == 0 && (i and 1) == 0) {
+                if ((j and 1) == 0 && (i and 1) == 0 && uvPos + 1 < out.size) {
                     val u = ((-38 * r - 74 * g + 112 * b + 128) ushr 8) + 128
                     val v = ((112 * r - 94 * g - 18 * b + 128) ushr 8) + 128
                     out[uvPos++] = u.coerceIn(0, 255).toByte()
@@ -299,6 +359,8 @@ class VideoMuxerEncoder(private val context: Context) {
     }
 
     companion object {
+        private const val TAG = "VideoMuxerEncoder"
         private const val TIMEOUT_US = 10_000L
+        private const val MAX_EOS_DRAIN_RETRIES = 150
     }
 }
